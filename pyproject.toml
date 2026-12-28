@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autoflow-device-sdk"
+version = "0.1.0"
+description = "Offline replay and multi-instance device automation SDK"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+vision = ["numpy>=1.24", "opencv-python>=4.8"]
+# Select exactly one Paddle backend per environment. Plain ocr uses a preinstalled backend.
+ocr = ["paddleocr>=3,<4", "numpy>=1.24"]
+ocr-cpu = ["paddleocr>=3,<4", "numpy>=1.24", "paddlepaddle>=3,<4"]
+ocr-gpu = ["paddleocr>=3,<4", "numpy>=1.24", "paddlepaddle-gpu>=3,<4"]
+yolo = ["ultralytics>=8", "numpy>=1.24", "opencv-python>=4.8"]
+dev = ["pytest>=8", "ruff", "mypy", "build"]
+
+[project.scripts]
+autoflow = "autoflow.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["autoflow", "autoflow.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+autoflow = ["py.typed"]
