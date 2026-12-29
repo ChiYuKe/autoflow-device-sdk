@@ -149,7 +149,39 @@ class PaddleOcrEngine:
         self._ocr = None
 
 
-_worker_engine: PaddleOcrEngine | None = None
+class DirectMlOcrEngine:
+    """RapidOCR's bundled Chinese/English models, using the Windows DXGI adapter."""
+
+    def __init__(self, language: str, min_confidence: float) -> None:
+        if language not in ('ch', 'en', 'zh', 'chinese'):
+            raise OcrError(f'DirectML OCR does not support language {language}')
+        from rapidocr import RapidOCR
+
+        self.min_confidence = min_confidence
+        self._ocr = RapidOCR(params={
+            'Global.text_score': 0.0,
+            'EngineConfig.onnxruntime.use_dml': True,
+        })
+        device = int(os.getenv('AUTOFLOW_DML_DEVICE', '0'))
+        # RapidOCR initializes lazily and ORT can silently create CPU sessions.
+        for load in (self._ocr._load_det_model, self._ocr._load_cls_model, self._ocr._load_rec_model):
+            session = load().session.session
+            if device:
+                session.set_providers([('DmlExecutionProvider', {'device_id': device}), 'CPUExecutionProvider'])
+            if session.get_providers()[:1] != ['DmlExecutionProvider']:
+                raise OcrError('DirectML 初始化失败，请检查 DirectX 12 显卡、驱动和 ONNX Runtime')
+            session.disable_fallback()
+
+    def recognize(self, image: object) -> list[OcrResult]:
+        result = self._ocr(image)
+        return normalize_ocr_result({'texts': result.txts, 'scores': result.scores, 'boxes': result.boxes},
+                                    min_confidence=self.min_confidence)
+
+    def close(self) -> None:
+        self._ocr = None
+
+
+_worker_engine: PaddleOcrEngine | DirectMlOcrEngine | None = None
 _worker_error: str | None = None
 
 
@@ -166,7 +198,23 @@ def _ocr_worker_init(language: str, use_gpu: bool, min_confidence: float) -> Non
             if sys.modules.get('torch') is not None:
                 raise OcrError('Move top-level torch/YOLO imports under the main guard before spawning OCR')
             sys.modules['torch'] = None  # type: ignore[assignment]
-        _worker_engine = PaddleOcrEngine(language=language, use_gpu=use_gpu, min_confidence=min_confidence)
+        backend = os.getenv('ONMYOJI_OCR_BACKEND', 'gpu') if use_gpu else 'cpu'
+        choices = [backend]
+        if use_gpu and os.getenv('ONMYOJI_OCR_AUTO') == '1':
+            if backend == 'gpu' and os.getenv('ONMYOJI_OCR_DIRECTML') == '1':
+                choices.append('directml')
+            choices.append('cpu')
+        for index, choice in enumerate(choices):
+            try:
+                if choice == 'directml':
+                    _worker_engine = DirectMlOcrEngine(language, min_confidence)
+                else:
+                    _worker_engine = PaddleOcrEngine(language=language, use_gpu=choice == 'gpu', min_confidence=min_confidence)
+                break
+            except Exception as error:
+                if index + 1 == len(choices):
+                    raise
+                print(f'{choice} OCR initialization failed; trying {choices[index + 1]}: {error}', file=sys.stderr)
     except Exception as exc:
         # Escaping a Pool initializer triggers an unbounded respawn loop.
         _worker_error = f'{type(exc).__name__}: {exc}'

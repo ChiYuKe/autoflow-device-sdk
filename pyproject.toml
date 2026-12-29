@@ -15,6 +15,7 @@ vision = ["numpy>=1.24", "opencv-python>=4.8"]
 ocr = ["paddleocr>=3,<4", "numpy>=1.24"]
 ocr-cpu = ["paddleocr>=3,<4", "numpy>=1.24", "paddlepaddle>=3,<4"]
 ocr-gpu = ["paddleocr>=3,<4", "numpy>=1.24", "paddlepaddle-gpu>=3,<4"]
+ocr-directml = ["rapidocr==3.10.1", "onnxruntime-directml==1.24.4; sys_platform == 'win32'"]
 yolo = ["ultralytics>=8", "numpy>=1.24", "opencv-python>=4.8"]
 dev = ["pytest>=8", "ruff", "mypy", "build"]
 
