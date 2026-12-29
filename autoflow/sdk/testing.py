@@ -29,13 +29,17 @@ class ReplayContext:
         self.frames = iter(frames)
         self.ocr_results = iter(ocr) if ocr is not None else None
         self.engine: OcrEngine | None = None
-        self._recognized: dict[Box, list[OcrResult]] = {}
+        self._recognized: dict[Box | None, list[OcrResult]] = {}
         self.mapper = CoordinateMapper(*reference, *reference)
         self.current: Observation | None = None
         self.last_frame: DeviceFrame | None = None
+        self.signals_dir: Path | None = None
+        self.group_id = ""
+        self._shared_data: dict[str, bytes] = {}
         self.cancelled = False
         self.taps: list[tuple[int, int]] = []
         self.swipes: list[tuple[int, int, int, int, int]] = []
+        self.keys: list[str] = []
         self.logs: list[dict[str, Any]] = []
         self.captures = 0
         self.time = 0.0
@@ -82,17 +86,20 @@ class ReplayContext:
         self.swipes.append((x, y, end_x, end_y, duration_ms))
         self.advance(duration_ms / 1000)
 
-    def ocr(self, *, roi: Box) -> list[OcrResult]:
+    def key(self, keycode: str) -> None:
+        self.keys.append(keycode)
+
+    def ocr(self, *, roi: Box | None = None) -> list[OcrResult]:
         if self.ocr_results is None:
             self.observe()
         return self.ocr_current(roi=roi)
 
-    def ocr_current(self, *, roi: Box) -> list[OcrResult]:
+    def ocr_current(self, *, roi: Box | None = None) -> list[OcrResult]:
         if self.ocr_results is not None:
             return next(self.ocr_results, [])
         if not isinstance(self.current, DeviceFrame):
             raise OcrError("文字回放需要截图，或通过 Replay(ocr=...) 提供模拟识别结果")
-        area = self.mapper.rect(roi).as_tuple()
+        area = self.mapper.rect(roi).as_tuple() if roi is not None else None
         if area not in self._recognized:
             image = crop_frame(self.current, area)
             try:
@@ -103,7 +110,9 @@ class ReplayContext:
                 results = self.engine.recognize(image)
             except Exception as exc:
                 raise OcrError(f"截图回放 OCR 失败，请检查本地识别环境和模型：{exc}") from exc
-            self._recognized[area] = [item.translated(area[0], area[1]) for item in results]
+            self._recognized[area] = (
+                [item.translated(area[0], area[1]) for item in results] if area is not None else list(results)
+            )
         return self._recognized[area]
 
     def log(self, message: str, **fields: Any) -> None:
@@ -131,6 +140,7 @@ class Replay(Game):
         self._last_sample: Observation | None = None
         self.taps = self.device.taps
         self.swipes = self.device.swipes
+        self.keys = self.device.keys
         self.saved: dict[str, Observation] = {}
         super().__init__(
             self.device, clock=lambda: self.device.time, sleeper=self.device.advance, on_step=self.steps.append, timeout=timeout, index=index, count=count
@@ -157,6 +167,8 @@ class Replay(Game):
     def _capture(self) -> Frame:
         current = self.device.observe()
         if current is self._last_sample and self._last_observation is not None:
+            if self.device.ocr_results is not None:
+                self._last_observation._ocr_cache.clear()
             return self._last_observation
         if isinstance(current, Mapping):
             snapshot = dict(current)
@@ -165,7 +177,11 @@ class Replay(Game):
                 point = snapshot.get(target)
                 return Match(target, point[0], point[1], 1.0) if point is not None else None
 
-            self._last_observation = Frame(lookup)
+            def recognize(roi: Box | None) -> list[OcrResult]:
+                self.check()
+                return list(self.device.ocr_current(roi=roi))
+
+            self._last_observation = Frame(lookup, recognize=recognize)
         else:
             self._last_observation = super()._capture()
         self._last_sample = current

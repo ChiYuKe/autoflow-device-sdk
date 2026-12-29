@@ -12,7 +12,7 @@ from .game import Game
 
 
 def sync(game: Game, name: str, timeout: float = 30) -> None:
-    """Wait for every instance to reach this point in the same order. A solo run passes immediately."""
+    """等待本次运行的所有实例按相同顺序到达同步点。单实例直接通过。timeout 为超时秒数，范围为 1 至 300。"""
     if not isinstance(name, str) or not 1 <= len(name.strip()) <= 40:
         raise ValueError('同步点名称应为 1 到 40 个字符')
     if isinstance(timeout, bool) or not isinstance(timeout, (float, int)) or not math.isfinite(timeout) or not 1 <= timeout <= 300:

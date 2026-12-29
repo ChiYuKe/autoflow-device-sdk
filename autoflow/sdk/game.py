@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
+import os
 import random
 import sys
 import traceback
 import time
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,11 +69,18 @@ class Game:
         self._on_step, self._on_start = on_step, on_start
         self._step = 0
 
+    @property
+    def group_id(self) -> str:
+        """当前多开任务分组标识，单开或未分组时为空字符串。"""
+        value = getattr(self.context, "group_id", "")
+        return value if isinstance(value, str) else ""
+
     def load(self, catalog: str) -> None:
+        """按名称加载画面模板库，加载后可直接用目标名称查找或点击。"""
         self._vision.load(catalog)
 
     def on_screen(self, target: Target, handler: Callable[[Match], None], *, priority: int = 0, limit: int = 3) -> Callable[[], None]:
-        """Register a synchronous interrupt. Return a function that unregisters it."""
+        """注册画面处理函数。识别到目标时调用 handler，传入匹配结果。priority 设置优先级，limit 限制连续处理次数。返回可取消注册的函数。"""
         if limit < 1:
             raise ValueError("limit must be positive")
         rule = _Interrupt(target, handler, priority, limit)
@@ -84,21 +93,24 @@ class Game:
         return remove
 
     def log(self, message: str, **fields: Any) -> None:
+        """写入运行日志。message 为消息内容，可用额外的关键字参数记录相关数据。"""
         self.context.log(message, **fields)
 
     def save_frame(self, name: str) -> Path:
-        """Save the last observed frame, capturing only if no frame exists."""
+        """保存最近一次观察到的画面并返回文件路径。尚未观察过画面时才会截图。"""
         self.check()
         frame = self.context.last_frame
         return Path(self.context.save_frame(self.context.capture() if frame is None else frame, name))
 
     def check(self) -> None:
+        """检查任务是否已取消或超时。长循环中应定期调用，方便及时停止任务。"""
         self.context.check_cancelled()
         if self._clock() >= self._deadline:
             path = " → ".join(name for _, name in self._steps) or "脚本"
             raise ScriptTimeoutError(f"{path} 超时")
 
     def sleep(self, seconds: float) -> None:
+        """等待指定秒数。等待期间持续检查任务是否已取消或超时。"""
         if not math.isfinite(seconds) or seconds < 0:
             raise ValueError("seconds must be finite and nonnegative")
         end = self._clock() + seconds
@@ -111,6 +123,7 @@ class Game:
 
     @contextmanager
     def step(self, name: str, timeout: float = 300) -> Iterator[None]:
+        """用 with game.step("步骤名") 记录执行步骤。timeout 为超时秒数，嵌套步骤也受外层时限约束。"""
         self.check()
         if timeout <= 0 or not math.isfinite(timeout):
             raise ValueError("step timeout must be finite and positive")
@@ -159,7 +172,7 @@ class Game:
         return self._vision.capture()
 
     def frame(self) -> Frame:
-        """Check interrupts on the same frame, then discard it after any intervention."""
+        """获取当前画面。在同一帧上检查已注册的弹窗，处理后重新截图。可用返回的 Frame 多次查找目标。"""
         if not self._handlers or self._handling:
             self.check()
             observation = self._capture()
@@ -189,39 +202,104 @@ class Game:
             else:
                 return frame
 
-    def wait(self, *targets: Target, timeout: float = 10, interval: float = 0.2) -> Match:
+    def wait(self, *targets: Target, timeout: float = 10, interval: float = 0.2, stable: int = 1) -> Match:
+        """按传入顺序查找目标，返回首个匹配结果。timeout 为超时秒数，interval 为检查间隔秒数，stable 为连续命中帧数。超时抛出 ScreenTimeout。"""
         if interval <= 0 or not math.isfinite(interval) or timeout < 0 or not math.isfinite(timeout):
             raise ValueError("invalid polling interval or wait timeout")
+        if type(stable) is not int or stable < 1:
+            raise ValueError("stable 必须是大于等于 1 的整数")
         if not targets:
             raise ValueError("wait requires at least one target")
         end = self._clock() + timeout
+        last_target: Target | None = None
+        streak = 0
         while True:
-            if hit := self.frame().first(*targets):
-                return hit
+            hit = self.frame().first(*targets)
+            if hit is not None:
+                streak = streak + 1 if hit.target == last_target else 1
+                last_target = hit.target
+                if streak >= stable:
+                    return hit
+            else:
+                last_target = None
+                streak = 0
             left = end - self._clock()
             if left <= 0:
                 raise ScreenTimeout(f"等待画面超时 {targets}")
             self.sleep(min(left, interval))
 
+    def navigate(self, destination: str, screens: Mapping[str, Sequence[Target]],
+                 buttons: Mapping[str, Target], *, timeout: float = 15) -> Frame:
+        """自动前往目标画面，返回确认到达的帧。screens 为各画面必须同时出现的特征，buttons 为从各画面前往目标的下一步按钮。
+
+        连续两帧确认画面后才操作。每个来源画面最多点击一次，未知或冲突时等待，超时抛出 ScreenTimeout。
+        """
+        if destination not in screens or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("目标画面未定义或导航超时参数无效")
+        deadline = self._clock() + timeout
+        visited: set[str] = set()
+        previous = None
+        reason = "未识别到唯一画面"
+        while self._clock() < deadline:
+            frame = self.frame()
+            current = frame.identify(screens)
+            if current is not None and current == previous:
+                if current == destination:
+                    self.log(f"已到达{destination}")
+                    return frame
+                if current not in buttons:
+                    raise ScreenTimeout(f"没有从{current}前往{destination}的路线")
+                if current not in visited:
+                    hit = frame.find(buttons[current])
+                    reason = f"{current}未找到入口"
+                    if hit:
+                        self.log(f"当前画面为{current}，点击入口前往{destination}")
+                        self.tap(hit.x, hit.y, random_offset=3)
+                        visited.add(current)
+                        reason = f"点击{current}入口后未确认到达"
+            previous = current
+            self.sleep(0.3)
+        raise ScreenTimeout(f"前往{destination}超时，{reason}")
+
     def visible(self, target: Target) -> bool:
+        """获取新画面并检查目标是否可见，找到时返回 True，否则返回 False。"""
         return self.frame().find(target) is not None
 
-    def tap(self, x: int, y: int, *, random_offset: int = DEFAULT_CLICK_OFFSET,
-            random_interval: tuple[float, float] = DEFAULT_CLICK_INTERVAL) -> None:
-        """按参考坐标点击；可指定各轴最大偏移像素和点击前等待秒数范围。"""
+    def tap(
+        self,
+        x: int,
+        y: int,
+        *,
+        random_offset: int | tuple[int, int] = DEFAULT_CLICK_OFFSET,
+        random_interval: tuple[float, float] = DEFAULT_CLICK_INTERVAL,
+    ) -> None:
+        """按参考坐标点击；random_offset 支持单个整数或 (dx, dy) 两轴独立偏移，random_interval 指定点击前等待秒数范围。"""
         self.check()
-        if type(random_offset) is not int or not 0 <= random_offset <= 1920:
-            raise ValueError('随机偏移应为 0 到 1920 的整数像素')
-        if (not isinstance(random_interval, (tuple, list)) or len(random_interval) != 2
-                or not all(type(t) in (int, float) for t in random_interval)
-                or not 0 <= random_interval[0] <= random_interval[1] <= 60):
-            raise ValueError('随机等待应满足 0 ≤ 最短 ≤ 最长 ≤ 60 秒')
-        if random_offset:
+        if type(random_offset) is int:
+            dx = dy = random_offset
+        elif (
+            isinstance(random_offset, tuple)
+            and len(random_offset) == 2
+            and all(type(v) is int for v in random_offset)
+        ):
+            dx, dy = random_offset
+        else:
+            raise ValueError("随机偏移应为 0 到 1920 的整数像素或 (dx, dy) 整数二元组")
+        if not (0 <= dx <= 1920 and 0 <= dy <= 1920):
+            raise ValueError("随机偏移应为 0 到 1920 的整数像素")
+        if (
+            not isinstance(random_interval, (tuple, list))
+            or len(random_interval) != 2
+            or not all(type(t) in (int, float) for t in random_interval)
+            or not 0 <= random_interval[0] <= random_interval[1] <= 60
+        ):
+            raise ValueError("随机等待应满足 0 ≤ 最短 ≤ 最长 ≤ 60 秒")
+        if dx or dy:
             mapper = self.context.mapper
             if not (0 <= x < mapper.reference_width and 0 <= y < mapper.reference_height):
-                raise ValueError('点击位置超出参考画面')
-            x = random.randint(max(0, x - random_offset), min(mapper.reference_width - 1, x + random_offset))
-            y = random.randint(max(0, y - random_offset), min(mapper.reference_height - 1, y + random_offset))
+                raise ValueError("点击位置超出参考画面")
+            x = random.randint(max(0, x - dx), min(mapper.reference_width - 1, x + dx))
+            y = random.randint(max(0, y - dy), min(mapper.reference_height - 1, y + dy))
         if random_interval[1]:
             self.sleep(random.uniform(*random_interval))
         self.context.tap(x, y)
@@ -239,8 +317,22 @@ class Game:
         self.context.swipe(x, y, end_x, end_y, duration_ms=duration_ms)
         self.check()
 
-    def click_text(self, text: str, *, timeout: float = 10, random_offset: int = DEFAULT_CLICK_OFFSET,
-                   random_interval: tuple[float, float] = DEFAULT_CLICK_INTERVAL) -> bool:
+    def key(self, keycode: str) -> None:
+        """发送设备按键事件（例如 BACK、HOME）。"""
+        if not isinstance(keycode, str) or not keycode.strip():
+            raise ValueError("按键名称不能为空")
+        self.check()
+        self.context.key(keycode.strip())
+        self.check()
+
+    def click_text(
+        self,
+        text: str,
+        *,
+        timeout: float = 10,
+        random_offset: int | tuple[int, int] = DEFAULT_CLICK_OFFSET,
+        random_interval: tuple[float, float] = DEFAULT_CLICK_INTERVAL,
+    ) -> bool:
         """全屏查找唯一完整匹配的 OCR 文字，点击一次；超时抛出 ScreenTimeout。"""
         self.check()
         if not isinstance(text, str) or not text.strip():
@@ -256,12 +348,25 @@ class Game:
         self.tap(*point, random_offset=random_offset, random_interval=random_interval)
         return True
 
-    def click(self, target: Target, *, timeout: float = 5, until: Target | None = None, attempts: int = 2,
-              optional: bool = False, page: bool = False, random_offset: int = DEFAULT_CLICK_OFFSET,
-              random_interval: tuple[float, float] = DEFAULT_CLICK_INTERVAL) -> bool:
-        """Re-locate before every tap. Never retry after a confirmed disappearance."""
+    def click(
+        self,
+        target: Target,
+        *,
+        timeout: float = 5,
+        until: Target | None = None,
+        attempts: int = 2,
+        optional: bool = False,
+        page: bool = False,
+        offset: tuple[int, int] = (0, 0),
+        random_offset: int | tuple[int, int] = DEFAULT_CLICK_OFFSET,
+        random_interval: tuple[float, float] = DEFAULT_CLICK_INTERVAL,
+    ) -> bool:
+        """定位并点击目标，每次点击前重新定位。支持用 offset=(dx, dy) 相对命中中心偏移点击。目标消失后不再重试。until 指定点击后等待的目标，attempts 限制点击次数。optional 为 True 时，未找到目标则返回 False。page 为 True 时点击后短暂等待，不能同时指定 until。"""
         if attempts < 1 or (page and until is not None):
             raise ValueError("use positive attempts and either page or until")
+        if not (isinstance(offset, tuple) and len(offset) == 2 and all(type(v) is int for v in offset)):
+            raise ValueError("offset 必须是 (dx, dy) 整数二元组")
+        ox, oy = offset
         for attempt in range(attempts):
             try:
                 hit = self.wait(target, timeout=0 if optional or attempt else timeout)
@@ -273,7 +378,7 @@ class Game:
                 if optional:
                     return False
                 raise
-            self.tap(hit.x, hit.y, random_offset=random_offset, random_interval=random_interval)
+            self.tap(hit.x + ox, hit.y + oy, random_offset=random_offset, random_interval=random_interval)
             if page:
                 self.sleep(0.4)
                 return True
@@ -291,8 +396,76 @@ class Game:
                 self.sleep(0.15)
         raise ScreenTimeout(f"点击后画面未变化 {target}")
 
+    def _shared_key(self, key: str) -> str:
+        if not isinstance(key, str) or not key or "/" in key or "\\" in key or ".." in key or key in {".", ".."}:
+            raise ValueError(f"无效的共享数据键名：{key}")
+        return f"{self.group_id}-{key}" if self.group_id else key
+
+    def shared_file(self, key: str) -> Path:
+        """返回同组共享数据对应的信号文件路径，按本次任务分组隔离。"""
+        signals_dir = getattr(self.context, "signals_dir", None)
+        if signals_dir is None:
+            raise RuntimeError("当前运行环境未配置 signals_dir，无法获取共享文件路径")
+        return Path(signals_dir) / self._shared_key(key)
+
+    def share(self, key: str, data: bytes) -> None:
+        """向同组实例原子写入共享字节数据，供其他实例通过 read_shared 读取。"""
+        self.check()
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError("共享数据必须是 bytes")
+        raw = bytes(data)
+        signals_dir = getattr(self.context, "signals_dir", None)
+        if signals_dir is None:
+            store = getattr(self.context, "_shared_data", None)
+            if isinstance(store, dict):
+                store[self._shared_key(key)] = raw
+                return
+            raise RuntimeError("当前运行环境未配置 signals_dir，无法写入共享数据")
+        path = self.shared_file(key)
+        path.parent.mkdir(exist_ok=True, parents=True)
+        temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            temp.write_bytes(raw)
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def read_shared(self, key: str, *, timeout: float = 0, interval: float = 0.25) -> bytes | None:
+        """读取同组实例共享的字节数据；未就绪时在 timeout 秒内轮询等待，超时返回 None。"""
+        if interval <= 0 or not math.isfinite(interval) or timeout < 0 or not math.isfinite(timeout):
+            raise ValueError("invalid polling interval or read_shared timeout")
+        end = self._clock() + timeout
+        signals_dir = getattr(self.context, "signals_dir", None)
+        while True:
+            self.check()
+            if signals_dir is None:
+                store = getattr(self.context, "_shared_data", None)
+                if isinstance(store, dict):
+                    if (value := store.get(self._shared_key(key))) is not None:
+                        return value
+                else:
+                    raise RuntimeError("当前运行环境未配置 signals_dir，无法读取共享数据")
+            else:
+                path = self.shared_file(key)
+                if path.is_file():
+                    return path.read_bytes()
+            left = end - self._clock()
+            if left <= 0:
+                return None
+            self.sleep(min(left, interval))
+
+    def clear_shared(self, key: str) -> None:
+        """清理当前任务分组下指定键名的共享数据。"""
+        signals_dir = getattr(self.context, "signals_dir", None)
+        if signals_dir is None:
+            store = getattr(self.context, "_shared_data", None)
+            if isinstance(store, dict):
+                store.pop(self._shared_key(key), None)
+            return
+        self.shared_file(key).unlink(missing_ok=True)
+
     def text(self, name: str, roi: Box, timeout: float = 0) -> tuple[int, int] | None:
-        """Only a unique exact OCR match can be clicked."""
+        """在 roi 区域内识别文字。仅有一处与 name 完全匹配时返回中心坐标，否则在等待结束后返回 None。timeout 为 0 时只识别一次。"""
         if not math.isfinite(timeout) or timeout < 0:
             raise ValueError("invalid OCR timeout")
         end = self._clock() + timeout

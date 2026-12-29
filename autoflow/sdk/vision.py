@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -11,6 +12,7 @@ from typing import Any, Callable
 from ..devices.coordinates import Rect
 from ..exceptions import VisionError
 from ..vision.image import frame_to_bgr
+from ..vision.ocr import OcrResult
 
 Box = tuple[int, int, int, int]
 
@@ -52,20 +54,66 @@ class Match:
 class Frame:
     """A single observation. Multiple checks on it never trigger another capture."""
 
-    def __init__(self, lookup: Callable[[Target], Match | None]):
+    def __init__(
+        self,
+        lookup: Callable[[Target], Match | None],
+        *,
+        pixels: Callable[[bool], Any] | None = None,
+        recognize: Callable[[Box | None], list[OcrResult]] | None = None,
+    ) -> None:
         self._lookup = lookup
+        self._pixels = pixels
+        self._recognize = recognize
         self.results: dict[Target, Match | None] = {}
+        self._bgr_cache: dict[bool, Any] = {}
+        self._ocr_cache: dict[Box | None, list[OcrResult]] = {}
 
     def find(self, target: Target) -> Match | None:
+        """在当前帧中查找目标并缓存结果。未找到时返回 None，不会重新截图。"""
         if target not in self.results:
             self.results[target] = self._lookup(target)
         return self.results[target]
 
+    def identify(self, screens: Mapping[str, Sequence[Target]]) -> str | None:
+        """按画面名称和特征识别当前帧。仅当一个画面的全部特征命中时返回名称，未知或多个画面同时命中返回 None。"""
+        matches = [name for name, markers in screens.items() if markers and all(self.find(t) for t in markers)]
+        return matches[0] if len(matches) == 1 else None
+
     def first(self, *targets: Target) -> Match | None:
+        """按传入顺序在当前帧中查找目标，返回首个匹配结果。均未找到时返回 None。"""
         for target in targets:
             if hit := self.find(target):
                 return hit
         return None
+
+    def has_pixels(self) -> bool:
+        """返回当前帧是否包含像素图像；离线映射回放帧为 False。"""
+        return self._pixels is not None
+
+    def bgr(self, *, reference: bool = True) -> Any:
+        """返回当前帧的 BGR 图像数组。reference=True 时缩放到参考分辨率（默认 1920×1080）。"""
+        if reference not in self._bgr_cache:
+            if self._pixels is None:
+                raise VisionError("当前帧不包含像素图像，无法读取 BGR 数据")
+            self._bgr_cache[reference] = self._pixels(reference)
+        return self._bgr_cache[reference]
+
+    def ocr(self, roi: Box | None = None) -> list[OcrResult]:
+        """在当前帧的指定区域内识别文字并缓存结果，不会重新截图。roi 为 None 时识别整帧。"""
+        if roi is not None:
+            if (
+                not isinstance(roi, tuple)
+                or len(roi) != 4
+                or not all(type(v) is int for v in roi)
+                or min(roi[:2]) < 0
+                or min(roi[2:]) <= 0
+            ):
+                raise ValueError(f"invalid ROI: {roi}")
+        if roi not in self._ocr_cache:
+            if self._recognize is None:
+                raise VisionError("当前帧不支持 OCR 识别")
+            self._ocr_cache[roi] = self._recognize(roi)
+        return self._ocr_cache[roi]
 
 
 class Vision:
@@ -77,8 +125,27 @@ class Vision:
         self._templates: dict[str, Any] = {}
 
     def capture(self) -> Frame:
-        pixels = frame_to_bgr(self.context.capture())
-        return Frame(lambda target: self._match(pixels, target))
+        raw = self.context.capture()
+        pixels = frame_to_bgr(raw)
+        mapper = self.context.mapper
+
+        def to_bgr(reference: bool) -> Any:
+            if not reference:
+                return pixels
+            ref_size = (mapper.reference_width, mapper.reference_height)
+            if (pixels.shape[1], pixels.shape[0]) == ref_size:
+                return pixels
+            import cv2
+
+            return cv2.resize(pixels, ref_size)
+
+        def recognize(roi: Box | None) -> list[OcrResult]:
+            self.check()
+            if hasattr(self.context, "_ocr_frame"):
+                return list(self.context._ocr_frame(raw, roi=roi))
+            return list(self.context.ocr_current(roi=roi))
+
+        return Frame(lambda target: self._match(pixels, target), pixels=to_bgr, recognize=recognize)
 
     def load(self, catalog: str) -> None:
         """Optional named image library. Scripts may also pass Image objects directly."""

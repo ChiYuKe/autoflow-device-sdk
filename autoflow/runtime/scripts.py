@@ -8,10 +8,10 @@ import json
 import math
 import sys
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 
 from ..defaults import DEFAULT_REFERENCE
 from ..exceptions import CancelledError, ConfigError, ScriptTimeoutError
@@ -22,6 +22,46 @@ from .script_modules import LocalModule, capture_modules, script_imports
 
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
 MAX_SAFE_INTEGER = (1 << 53) - 1
+
+_Entry = TypeVar("_Entry", bound=Callable[..., Any])
+
+
+def multi_instance(*, independent: bool) -> Callable[[_Entry], _Entry]:
+    """设置多开任务中某个实例报错时，其他实例是否继续运行。
+
+    - independent=True：独立任务。只停报错实例，其余继续，汇总保留失败记录。
+    - independent=False：组队任务。同组实例一起停止。省略装饰器时也采用此策略。
+
+    写在 def run 上方。调度器在启动前读取源码，只接受字面量 True 或 False。
+    """
+    # The supervisor reads the decorator before dispatch. Preserve the original signature.
+    return lambda entry: entry
+
+
+def _independent_instances(tree: ast.Module, fn: ast.FunctionDef) -> bool:
+    names = {"multi_instance"}
+    modules = {"autoflow"}
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module == "autoflow":
+            names.update(a.asname or a.name for a in node.names if a.name == "multi_instance")
+        elif isinstance(node, ast.Import):
+            modules.update(a.asname or a.name for a in node.names if a.name == "autoflow")
+    mode = None
+    for decorator in fn.decorator_list:
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        if not ((isinstance(target, ast.Name) and target.id in names) or
+                (isinstance(target, ast.Attribute) and target.attr == "multi_instance"
+                 and isinstance(target.value, ast.Name) and target.value.id in modules)):
+            continue
+        if mode is not None:
+            raise InvalidEntry("run 只能声明一次 multi_instance", decorator)
+        if (not isinstance(decorator, ast.Call) or decorator.args or len(decorator.keywords) != 1
+                or decorator.keywords[0].arg != "independent"
+                or not isinstance(decorator.keywords[0].value, ast.Constant)
+                or type(decorator.keywords[0].value.value) is not bool):
+            raise InvalidEntry("请使用 @multi_instance(independent=True) 或 @multi_instance(independent=False)", decorator)
+        mode = decorator.keywords[0].value.value
+    return mode is True
 
 
 class InvalidEntry(ConfigError):
@@ -42,6 +82,8 @@ class Script:
     timeout_seconds: float = 21600
     modules: tuple[LocalModule, ...] = ()
     scripts_root: Path | None = None
+    independent_instances: bool = False
+    choices: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def relative_name(self) -> str:
@@ -60,6 +102,8 @@ class Script:
                     raise ConfigError(f"参数须为有限数 {name}") from exc
             if name not in self.defaults or type(value) is not type(self.defaults[name]):
                 raise ConfigError(f"{self.path.name} 参数名或类型错误 {name}")
+            if name in self.choices and value not in self.choices[name]:
+                raise ConfigError(f"{self.path.name} 参数 {name} 不在可选项中")
             if type(value) is int and abs(value) > MAX_SAFE_INTEGER:
                 raise ConfigError(f"参数 {name} 超出安全整数范围 ±{MAX_SAFE_INTEGER}")
             if isinstance(value, float) and not math.isfinite(value):
@@ -71,6 +115,7 @@ class Script:
         return {
             "name": self.relative_name, "hash": self.file_hash, "description": self.description,
             "defaults": self.defaults, "types": {k: type(v).__name__ for k, v in self.defaults.items()},
+            "choices": {k: list(v) for k, v in self.choices.items()},
         }
 
 
@@ -153,7 +198,15 @@ def parse_script(path: Path, source: bytes, *, include_modules: bool = False, sc
     if not args.args or args.args[0].arg != "game" or args.posonlyargs or args.kwarg or args.vararg or len(args.defaults) != len(args.args) - 1:
         raise InvalidEntry(f"{name} 参数需写成 def run(game, 轮数=1)", fn)
     defaults = {}
+    choices: dict[str, tuple[str, ...]] = {}
     for param, expr in zip(args.args[1:] + args.kwonlyargs, args.defaults + args.kw_defaults, strict=True):
+        annotation = param.annotation
+        if isinstance(annotation, ast.Subscript) and isinstance(annotation.value, ast.Name) and annotation.value.id == "Literal":
+            literals = annotation.slice.elts if isinstance(annotation.slice, ast.Tuple) else [annotation.slice]
+            parsed = tuple(ast.literal_eval(item) for item in literals)
+            if not parsed or not all(type(item) is str for item in parsed):
+                raise InvalidEntry(f"{name} 参数 Literal 选项必须是字符串", param)
+            choices[param.arg] = parsed
         try:
             value = ast.literal_eval(expr) if expr else None
         except (ValueError, TypeError):
@@ -163,12 +216,16 @@ def parse_script(path: Path, source: bytes, *, include_modules: bool = False, sc
         if type(value) is int and abs(value) > MAX_SAFE_INTEGER:
             raise InvalidEntry(f"{name} 参数 {param.arg} 超出安全整数范围 ±{MAX_SAFE_INTEGER}", expr or param)
         defaults[param.arg] = value
+        if param.arg in choices and value not in choices[param.arg]:
+            raise InvalidEntry(f"{name} 参数 {param.arg} 默认值必须在 Literal 选项中", param)
     base_root = scripts_root or path.parent
     return Script(
         path, source, hashlib.sha256(source).hexdigest(), defaults,
         ast.get_docstring(fn) or ast.get_docstring(tree) or "",
         modules=capture_modules(path, tree, base_root) if include_modules else (),
         scripts_root=base_root,
+        independent_instances=_independent_instances(tree, fn),
+        choices=choices,
     )
 
 

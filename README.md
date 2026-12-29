@@ -2,6 +2,20 @@
 
 独立的设备自动化 SDK，需要 Python 3.11 或更高版本。
 
+## 多开时如何处理实例报错
+
+```python
+from autoflow import Game, multi_instance
+
+@multi_instance(independent=True)
+def run(game: Game):
+    game.check()
+```
+
+独立任务使用 `independent=True`，只停止报错的实例，等其他实例完成后汇总失败记录。组队任务使用 `independent=False`，一个实例报错会停止同组其他实例。省略装饰器时默认联动停止。
+
+调度器在启动前读取入口函数的装饰器，参数必须直接写 `True` 或 `False`。
+
 在本仓库根目录使用独立虚拟环境：
 
 ```powershell

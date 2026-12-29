@@ -419,24 +419,30 @@ class MumuDevice:
         if down_result != 0 or up_result != 0:
             raise DeviceInputError(f"tap failed: down={down_result}, up={up_result}")
 
-    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> None:
-        """Send a swipe when the native SDK exposes a move primitive.
-
-        Older MuMu SDKs do not export touch-move; failing explicitly is safer
-        than silently reducing a swipe to a tap.
-        """
-        raise DeviceInputError("MuMu native backend does not expose swipe input; use the ADB backend")
-
-    def key(self, keycode: str) -> None:
+    def _ensure_adb_input(self, action: str) -> AdbDevice:
         if not self.adb_serial:
-            raise DeviceInputError("MuMu native backend does not expose key input; configure adb_serial for key fallback")
+            raise DeviceInputError(
+                f"MuMu native backend does not expose {action} input; configure adb_serial for {action} fallback"
+            )
         if self._adb_input is None:
             self._adb_input = AdbDevice(
                 self.adb_serial,
                 adb_path=self.adb_path,
                 instance_id=self.instance_id,
             ).connect()
-        self._adb_input.key(keycode)
+        return self._adb_input
+
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> None:
+        """Send a swipe through ADB because the native MuMu SDK lacks touch-move."""
+        adb = self._ensure_adb_input("swipe")
+        if self.width > 0 and self.height > 0 and (adb.width, adb.height) != (self.width, self.height):
+            raise DeviceInputError(
+                f"ADB 与模拟器分辨率不一致（ADB: {adb.width}x{adb.height}，MuMu: {self.width}x{self.height}）"
+            )
+        adb.swipe(x1, y1, x2, y2, duration_ms)
+
+    def key(self, keycode: str) -> None:
+        self._ensure_adb_input("key").key(keycode)
 
     def type_text(self, text: str) -> None:
         raise DeviceInputError("MuMu native backend does not expose text input; use the ADB backend")

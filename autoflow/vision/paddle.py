@@ -158,7 +158,7 @@ class DirectMlOcrEngine:
         from rapidocr import RapidOCR
 
         self.min_confidence = min_confidence
-        self._ocr = RapidOCR(params={
+        self._ocr: Any = RapidOCR(params={
             'Global.text_score': 0.0,
             'EngineConfig.onnxruntime.use_dml': True,
         })

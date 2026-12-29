@@ -222,7 +222,8 @@ class Supervisor:
 
             if group_id:
                 metadata = {"script": script.relative_name, "source_hash": script.file_hash}
-                group = _Group(group_id, metadata, GroupPolicy(), children, entries, {}, threading.Event())
+                policy = GroupPolicy(cancel_on_failure=not script.independent_instances)
+                group = _Group(group_id, metadata, policy, children, entries, {}, threading.Event())
                 self._groups[group_id] = group
                 self._run_groups.update(dict.fromkeys(children, group_id))
 
