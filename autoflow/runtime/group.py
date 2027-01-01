@@ -30,6 +30,7 @@ class _Group:
     manually_cancelled: set[str] = field(default_factory=set)
     sync_waiters: dict[str, tuple[str, str, float]] = field(default_factory=dict)
     sync_error: str = ''
+    publish_result: bool = True
 
 
 def group_status(group: _Group) -> str:

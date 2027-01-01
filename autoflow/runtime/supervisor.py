@@ -223,7 +223,8 @@ class Supervisor:
             if group_id:
                 metadata = {"script": script.relative_name, "source_hash": script.file_hash}
                 policy = GroupPolicy(cancel_on_failure=not script.independent_instances)
-                group = _Group(group_id, metadata, policy, children, entries, {}, threading.Event())
+                group = _Group(group_id, metadata, policy, children, entries, {}, threading.Event(),
+                               publish_result=not wait)
                 self._groups[group_id] = group
                 self._run_groups.update(dict.fromkeys(children, group_id))
 
@@ -316,7 +317,9 @@ class Supervisor:
                 for run_id in group.run_ids:
                     if run_groups.get(run_id) == group.group_id:
                         run_groups.pop(run_id, None)
-        if self.event_queue is not None:
+        # Synchronous callers read the persisted group. With no remaining reader,
+        # a large duplicate result can block the queue feeder at interpreter exit.
+        if group.publish_result and self.event_queue is not None:
             record = self._group_store(group.group_id).read(default={})
             self.event_queue.put({"type": "result", "run_id": group.group_id, "status": status, "record": record})
 
